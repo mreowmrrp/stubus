@@ -47,6 +47,26 @@
 
 static int sock = -1;
 
+#define DEBUG_STUBUS
+
+#ifdef DEBUG_STUBUS
+#define DEBUG(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
+#define DEBUG_HEX(data, len)                                                   \
+  do {                                                                         \
+    DEBUG("Hex dump (%zu bytes):", len);                                       \
+    for (size_t i = 0; i < len; i++) {                                         \
+      if (i % 16 == 0)                                                         \
+        fprintf(stderr, "%04zx: ", i);                                         \
+      fprintf(stderr, "%02x ", ((unsigned char *)(data))[i]);                  \
+      if (i % 16 == 15 || i == len - 1)                                        \
+        fprintf(stderr, "\n");                                                 \
+    }                                                                          \
+  } while (0)
+#else
+#define DEBUG(fmt, ...) ((void)0)
+#define DEBUG_HEX(data, len) ((void)0)
+#endif
+
 static void cleanup(int sig) {
   (void)sig;
   if (sock >= 0) {
@@ -64,23 +84,17 @@ static void die(const char *msg) {
 }
 
 static bool write_all(int fd, const void *buf, size_t len) {
-  fprintf(stderr, "write %zu bytes:\n", len);
+  DEBUG("writing %zu bytes:", len);
+  DEBUG_HEX(buf, len);
+
   const unsigned char *p = buf;
-
-  for (size_t i = 0; i < len; i++) {
-    if (p[i] >= 32 && p[i] < 127)
-      fprintf(stderr, "%c", p[i]);
-    else
-      fprintf(stderr, "<%02x>", p[i]);
-  }
-  fprintf(stderr, "\n");
-
-  const unsigned char *orig_p = buf;
   while (len) {
-    ssize_t n = write(fd, orig_p, len);
-    if (n <= 0)
+    ssize_t n = write(fd, p, len);
+    if (n <= 0) {
+      DEBUG("write failed :c %s", strerror(errno));
       return false;
-    orig_p += n;
+    }
+    p += n;
     len -= n;
   }
   return true;
@@ -93,10 +107,13 @@ static bool read_exact(int fd, void *buf, size_t len) {
     if (n < 0) {
       if (errno == EINTR)
         continue;
+      DEBUG("read failed :c %s", strerror(errno));
       return false;
     }
-    if (n == 0)
+    if (n == 0) {
+      DEBUG("unexpected end of input");
       return false;
+    }
     p += n;
     len -= n;
   }
@@ -119,19 +136,19 @@ static bool read_line(int fd, char *buf, size_t max) {
 }
 
 static void ok(int fd) {
-  const char *reply = "OK 0123456789abcdef0123456789abcdef\r\n";
-  write_all(fd, reply, strlen(reply));
+  constexpr const char reply[] = "OK 0123456789abcdef0123456789abcdef\r\n";
+  write_all(fd, reply, sizeof(reply) - 1);
 }
 
 static void reject(int fd) {
-  write_all(fd, "REJECTED EXTERNAL ANONYMOUS\r\n", 29);
+  constexpr const char reply[] = "REJECTED EXTERNAL ANONYMOUS\r\n";
+  write_all(fd, reply, sizeof(reply) - 1);
 }
 
 static void handle_sasl(int fd) {
   char nul;
   if (!read_exact(fd, &nul, 1) || nul != '\0') {
-    fprintf(stderr, "bad sasl init (got 0x%02x instead of 0x00)\n",
-            (unsigned char)nul);
+    DEBUG("bad sasl init (got 0x%02x instead of 0x00)", (unsigned char)nul);
     return;
   }
 
@@ -142,7 +159,7 @@ static void handle_sasl(int fd) {
     if (!read_line(fd, line, sizeof line))
       return;
 
-    fprintf(stderr, " sasl: %s sasl.len: %zu\n", line, strlen(line));
+    DEBUG("sasl: %s sasl.len: %zu", line, strlen(line));
 
     if (strncmp(line, "AUTH", 4) == 0) {
       if (line[4] == '\r' || line[4] == '\n') {
@@ -159,7 +176,7 @@ static void handle_sasl(int fd) {
         done = true;
       }
     } else if (strncmp(line, "BEGIN", 5) == 0) {
-      fprintf(stderr, "connection established\n");
+      DEBUG("connection established");
       return;
     } else if (strncmp(line, "CANCEL", 6) == 0 ||
                strncmp(line, "ERROR", 5) == 0) {
@@ -175,7 +192,7 @@ static void handle_sasl(int fd) {
       }
       continue;
     } else {
-      fprintf(stderr, "unsupported command, sending ERROR\n");
+      DEBUG("unsupported command, sending ERROR");
       write_all(fd, "ERROR \"Unknown command\"\r\n", 25);
     }
   }
@@ -194,7 +211,7 @@ static void haiii(int fd, uint32_t serial) {
 
   // REPLY_SERIAL (5) + and SIGNATURE (8)
   // field code (1) + sig (1) + 'u' + nul + serial (4) = 8
-  // field code (1) + sig (1) + 'g' + nul + length (1) + sig + nul = sig_len
+  // field code (1) + sig (1) + 'g' + nul + length (1) + sig + nul = 6 + sig_len
   constexpr uint32_t header_len = 8 + 6 + sig_len;
 
   // little-endian, return (METHOD_RETURN = 2), flags (no reply = 0), version
@@ -239,90 +256,110 @@ static void haiii(int fd, uint32_t serial) {
   body[4 + bus_len] = 0;
 
   const uint32_t len = (body - reply) + 4 + bus_len + 1;
+  DEBUG("handshake reply (serial %u)", serial);
   write_all(fd, reply, len);
 }
 
-#define CHECK_BYTES(needed)                                                    \
-  do {                                                                         \
-    if (fields + (needed) > end) {                                             \
-      return false; /* malformed */                                            \
-    }                                                                          \
-  } while (0)
+static bool read_uint32_le(const unsigned char **buf, const unsigned char *end,
+                           uint32_t *out_val) {
+  if (*buf + sizeof(uint32_t) > end)
+    return false;
+  *out_val = *(const uint32_t *)*buf;
+  *buf += sizeof(uint32_t);
+  return true;
+}
 
-#define PARSE_STRING_FIELD(target_var, target_str)                             \
-  do {                                                                         \
-    if (sig_len == 1 && *fields == 's') {                                      \
-      fields += 2; /* skip type and nul-term */                                \
-      CHECK_BYTES(4);                                                          \
-      uint32_t str_len = *(uint32_t *)fields;                                  \
-      fields += 4;                                                             \
-      CHECK_BYTES(str_len);                                                    \
-      if (strncmp((char *)fields, target_str, str_len) == 0) {                 \
-        target_var = true;                                                     \
-      }                                                                        \
-      fields += str_len + 1;                                                   \
-    } else {                                                                   \
-      fields += sig_len + 2;                                                   \
-    }                                                                          \
-  } while (0)
+static bool read_dbus_string(const unsigned char **buf,
+                             const unsigned char *end, const char **out_str,
+                             uint32_t *out_len) {
+  if (!read_uint32_le(buf, end, out_len))
+    return false;
+  if (*buf + *out_len + 1 > end)
+    return false;
 
-#define PARSE_UINT32_FIELD(target_var)                                         \
-  do {                                                                         \
-    if (sig_len == 1 && *fields == 'u') {                                      \
-      fields += 2; /* skip type and nul-term */                                \
-      CHECK_BYTES(4);                                                          \
-      target_var = *(uint32_t *)fields;                                        \
-      fields += 4;                                                             \
-    } else {                                                                   \
-      fields += sig_len + 2;                                                   \
-    }                                                                          \
-  } while (0)
+  *out_str = (const char *)*buf;
+  *buf += *out_len + 1; // str + nul-term
 
-// i don't fucking care anymore. kill me. i hate d-bus so much
-#define SKIP_FIELD fields += sig_len + 2;
+  // 4-byte boundary alignment as per d-bus marshalling rules
+  while ((uintptr_t)*buf % 4) {
+    (*buf)++;
+  }
+  return true;
+}
 
+static bool read_dbus_signature(const unsigned char **buf,
+                                const unsigned char *end) {
+  while (*buf < end && **buf != '\0') {
+    (*buf)++;
+  }
+  if (*buf >= end)
+    return false;
+  (*buf)++;
+  return true;
+}
+
+// Main function to check if the message is a "Hello" method call.
 static bool is_hello(const unsigned char *header, const unsigned char *data,
                      uint32_t header_len, uint32_t *serial) {
-  // first-byte != (METHOD_CALL = 1)
-  if (header[1] != 1) {
+  // header[1] != (METHOD_CALL = 1)
+  if (header[1] != 1)
     return false;
-  }
 
   const unsigned char *fields = data;
   const unsigned char *end = data + header_len;
 
-  bool is_hello = false;
-  bool is_dbus_interface = false;
+  bool is_hello_method = false, is_dbus_interface = false;
 
   while (fields < end) {
-    CHECK_BYTES(2);
+    if (fields + 4 > end)
+      return false;
 
-    unsigned char code = *fields++;
-    unsigned char sig_len = *fields++;
+    uint8_t code = fields[0];
+    char type = fields[2];
+    fields += 4; // padding
 
-    CHECK_BYTES(sig_len + 1);
-    switch (code) {
-    case 2: // INTERFACE
-      PARSE_STRING_FIELD(is_dbus_interface, "org.freedesktop.DBus");
+    switch (type) {
+    case 's': {
+      const char *str;
+      uint32_t str_len;
+      if (!read_dbus_string(&fields, end, &str, &str_len))
+        return false;
+
+      if (code == 2 && strncmp(str, "org.freedesktop.DBus", str_len) == 0) {
+        is_dbus_interface = true;
+      } else if (code == 3 && strncmp(str, "Hello", str_len) == 0) {
+        is_hello_method = true;
+      }
       break;
-    case 3: // MEMBER
-      PARSE_STRING_FIELD(is_hello, "Hello");
+    }
+    case 'u': {
+      uint32_t value;
+      if (!read_uint32_le(&fields, end, &value))
+        return false;
+      if (code == 5) {
+        *serial = value;
+      }
       break;
-    case 5: // REPLY_SERIAL
-      PARSE_UINT32_FIELD(*serial);
+    }
+    case 'g': {
+      if (!read_dbus_signature(&fields, end))
+        return false;
       break;
-    default:
-      SKIP_FIELD;
+    }
+    default: {
+      while ((uintptr_t)fields % 4 && fields < end) {
+        fields++;
+      }
       break;
+    }
     }
   }
 
-  return is_hello && is_dbus_interface;
+  return is_hello_method && is_dbus_interface;
 }
 
 static void handle_incoming(int fd) {
   unsigned char inc[16];
-
   bool handshaked = false;
 
   while (read_exact(fd, inc, 16)) {
@@ -330,60 +367,34 @@ static void handle_incoming(int fd) {
     uint32_t serial = *(uint32_t *)(inc + 8);
     uint32_t header = *(uint32_t *)(inc + 12);
 
-    printf("Message received: type=%u flags=%u version=%u\n", inc[1], inc[2],
-           inc[3]);
-    printf("  body.len=%u serial=%u header.len=%u\n", body, serial, header);
+    DEBUG("inc type=%u flags=%u version=%u", inc[1], inc[2], inc[3]);
+    DEBUG("  body.len=%u serial=%u header.len=%u", body, serial, header);
 
+    unsigned char *fields = nullptr;
     if (header > 0) {
-      unsigned char *hdr = malloc(header);
-      if (!hdr || !read_exact(fd, hdr, header)) {
-        free(hdr);
+      fields = malloc(header);
+      if (!fields || !read_exact(fd, fields, header)) {
+        free(fields);
         return;
       }
-      printf("  header: ");
-      for (uint32_t i = 0; i < header; i++) {
-        if (hdr[i] >= 32 && hdr[i] < 127)
-          putchar(hdr[i]);
-        else
-          printf("<%02x>", hdr[i]);
-      }
-      putchar('\n');
-      if (is_hello(inc, hdr, header, &serial)) {
+      DEBUG_HEX(fields, (size_t)header);
+
+      if (!handshaked && is_hello(inc, fields, header, &serial)) {
         printf("haii :3\n");
         haiii(fd, serial);
         handshaked = true;
-      }
-      free(hdr);
-
-      // skip body in case we alr handled the handshake thingy
-      if (handshaked) {
-        if (body > 0) {
-          unsigned char *data = malloc(body);
-          if (data) {
-            read_exact(fd, data, body);
-            free(data);
-          }
-        }
-        continue;
       }
     }
 
     if (body > 0) {
       unsigned char *data = malloc(body);
-      if (!data || !read_exact(fd, data, body)) {
+      if (data) {
+        read_exact(fd, data, body);
+        DEBUG_HEX(data, (size_t)body);
         free(data);
-        return;
       }
-      printf("  body: ");
-      for (uint32_t i = 0; i < body; i++) {
-        if (data[i] >= 32 && data[i] < 127)
-          putchar(data[i]);
-        else
-          printf("<%02x>", data[i]);
-      }
-      putchar('\n');
-      free(data);
     }
+    free(fields);
   }
 }
 
