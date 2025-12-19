@@ -1,3 +1,39 @@
+/*
+ * Copyright 2025 lívia clara
+ *
+ * Redistribution and use in source and binary forms, with or without
+   modification,
+ * are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+   this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+   and/or
+ * other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS”
+   AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+   FOR
+ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ ON
+ * ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -37,12 +73,14 @@ static bool write_all(int fd, const void *buf, size_t len) {
     else
       fprintf(stderr, "<%02x>", p[i]);
   }
+  fprintf(stderr, "\n");
 
+  const unsigned char *orig_p = buf;
   while (len) {
-    ssize_t n = write(fd, p, len);
+    ssize_t n = write(fd, orig_p, len);
     if (n <= 0)
       return false;
-    p += n;
+    orig_p += n;
     len -= n;
   }
   return true;
@@ -86,13 +124,14 @@ static void ok(int fd) {
 }
 
 static void reject(int fd) {
-  write_all(fd, "REJECTED EXTERNAL ANONYMOUS\r\n", 30);
+  write_all(fd, "REJECTED EXTERNAL ANONYMOUS\r\n", 29);
 }
 
 static void handle_sasl(int fd) {
   char nul;
   if (!read_exact(fd, &nul, 1) || nul != '\0') {
-    fprintf(stderr, "bad sasl init\n");
+    fprintf(stderr, "bad sasl init (got 0x%02x instead of 0x00)\n",
+            (unsigned char)nul);
     return;
   }
 
@@ -103,11 +142,16 @@ static void handle_sasl(int fd) {
     if (!read_line(fd, line, sizeof line))
       return;
 
-    fprintf(stderr, "sasl: %s", line);
+    fprintf(stderr, " sasl: %s sasl.len: %zu\n", line, strlen(line));
 
     if (strncmp(line, "AUTH", 4) == 0) {
       if (line[4] == '\r' || line[4] == '\n') {
         reject(fd);
+        continue;
+      }
+      char *space = strchr(line + 5, ' ');
+      if (!space || space[1] == '\r' || space[1] == '\n') {
+        write_all(fd, "DATA\r\n", 6);
         continue;
       }
       if (!done) {
@@ -124,79 +168,209 @@ static void handle_sasl(int fd) {
       return;
     } else if (strncmp(line, "NEGOTIATE_UNIX_FD", 17) == 0) {
       write_all(fd, "ERROR \"ain't no unix fd for u :c\"\r\n", 35);
+    } else if (strncmp(line, "DATA", 4) == 0) {
+      if (!done) {
+        ok(fd);
+        done = true;
+      }
+      continue;
     } else {
+      fprintf(stderr, "unsupported command, sending ERROR\n");
       write_all(fd, "ERROR \"Unknown command\"\r\n", 25);
     }
   }
 }
 
-// d-bus expects at least a "hello" reply
+static inline uint32_t pad8(uint32_t len) { return (len + 7) & ~7u; }
+
+// d-bus' handshake protocol expects a reply to "hello"
 static void haiii(int fd, uint32_t serial) {
-  // little-endian, return, flags, version
+  constexpr const char bus_name[] = ":1.0";
+  constexpr char signature[] = "s";
 
-  constexpr const char response[] = ":1.0";
-  unsigned char reply[64] = {'l', 2, 0, 1};
+  constexpr uint32_t bus_len = sizeof bus_name - 1;
+  constexpr uint32_t sig_len = sizeof signature - 1;
+  constexpr uint32_t body_len = 4 + bus_len + 1;
 
-  // body = uint32 len + string + NUL + pad
-  constexpr uint32_t name = sizeof response - 1;
-  constexpr uint32_t body = (4 + name + 1 + 3) & ~3;
-  constexpr uint32_t header = 16;
+  // REPLY_SERIAL (5) + and SIGNATURE (8)
+  // field code (1) + sig (1) + 'u' + nul + serial (4) = 8
+  // field code (1) + sig (1) + 'g' + nul + length (1) + sig + nul = sig_len
+  constexpr uint32_t header_len = 8 + 6 + sig_len;
 
-  // length, serial, header length
-  uint32_t *words = (uint32_t *)(reply + 4);
-  words[0] = body;
-  words[1] = serial;
-  words[2] = header;
+  // little-endian, return (METHOD_RETURN = 2), flags (no reply = 0), version
+  unsigned char reply[256] = {'l', 2, 0, 1};
 
-  // field code, pad, signature, pad
-  unsigned char *ser = reply + 16;
-  ser[0] = 1;
-  ser[1] = 0;
-  ser[2] = 'u';
-  ser[3] = 0;
-  *(uint32_t *)(ser + 4) = serial;
+  // length, serial, header length, headers
+  *(uint32_t *)(reply + 4) = body_len;
+  *(uint32_t *)(reply + 8) = serial;
+  *(uint32_t *)(reply + 12) = header_len;
+  unsigned char *fields = reply + 16;
+
+  // structure: f. code (REPLY_SERIAL = 5), sig. len (1), sig, nul
+  *fields++ = 5;
+  *fields++ = 1;
+  *fields++ = 'u';
+  *fields++ = 0;
+  *(uint32_t *)fields = serial;
+  fields += 4;
+
+  // structure: f. code (SIGNATURE = 5), sig. len (1), data type ('g' = sig),
+  // nul-term, data
+  *fields++ = 8;
+  *fields++ = 1;
+  *fields++ = 'g';
+  *fields++ = 0;
+  *fields++ = sig_len;
+
+  // nul-term'd sig
+  memcpy(fields, signature, sig_len);
+  fields += sig_len;
+  *fields++ = 0;
+
+  // 8-byte boundary alignment
+  while ((fields - reply) % 8 != 0) {
+    *fields++ = 0;
+  }
 
   // len, content, nul terminator
-  unsigned char *payload = reply + 16 + header;
-  *(uint32_t *)payload = name;
-  memcpy(payload + 4, response, name);
-  payload[4 + name] = 0;
+  unsigned char *body = fields;
+  *(uint32_t *)body = bus_len;
+  memcpy(body + 4, bus_name, bus_len);
+  body[4 + bus_len] = 0;
 
-  write_all(fd, reply, 16 + header + body);
+  const uint32_t len = (body - reply) + 4 + bus_len + 1;
+  write_all(fd, reply, len);
 }
 
-static void handle_messages(int fd) {
-  unsigned char header[16];
+#define CHECK_BYTES(needed)                                                    \
+  do {                                                                         \
+    if (fields + (needed) > end) {                                             \
+      return false; /* malformed */                                            \
+    }                                                                          \
+  } while (0)
 
-  while (read_exact(fd, header, 16)) {
-    uint32_t body = *(uint32_t *)(header + 4);
-    uint32_t serial = *(uint32_t *)(header + 8);
-    uint32_t hd = *(uint32_t *)(header + 12);
+#define PARSE_STRING_FIELD(target_var, target_str)                             \
+  do {                                                                         \
+    if (sig_len == 1 && *fields == 's') {                                      \
+      fields += 2; /* skip type and nul-term */                                \
+      CHECK_BYTES(4);                                                          \
+      uint32_t str_len = *(uint32_t *)fields;                                  \
+      fields += 4;                                                             \
+      CHECK_BYTES(str_len);                                                    \
+      if (strncmp((char *)fields, target_str, str_len) == 0) {                 \
+        target_var = true;                                                     \
+      }                                                                        \
+      fields += str_len + 1;                                                   \
+    } else {                                                                   \
+      fields += sig_len + 2;                                                   \
+    }                                                                          \
+  } while (0)
 
-    printf("Message received: type=%u flags=%u version=%u\n", header[1],
-           header[2], header[3]);
-    printf("  body.len=%u serial=%u header.len=%u\n", body, serial, hd);
+#define PARSE_UINT32_FIELD(target_var)                                         \
+  do {                                                                         \
+    if (sig_len == 1 && *fields == 'u') {                                      \
+      fields += 2; /* skip type and nul-term */                                \
+      CHECK_BYTES(4);                                                          \
+      target_var = *(uint32_t *)fields;                                        \
+      fields += 4;                                                             \
+    } else {                                                                   \
+      fields += sig_len + 2;                                                   \
+    }                                                                          \
+  } while (0)
 
-    if (hd > 0) {
-      unsigned char *hdr = malloc(hd);
-      if (!hdr || !read_exact(fd, hdr, hd)) {
+// i don't fucking care anymore. kill me. i hate d-bus so much
+#define SKIP_FIELD fields += sig_len + 2;
+
+static bool is_hello(const unsigned char *header, const unsigned char *data,
+                     uint32_t header_len, uint32_t *serial) {
+  // first-byte != (METHOD_CALL = 1)
+  if (header[1] != 1) {
+    return false;
+  }
+
+  const unsigned char *fields = data;
+  const unsigned char *end = data + header_len;
+
+  bool is_hello = false;
+  bool is_dbus_interface = false;
+
+  while (fields < end) {
+    CHECK_BYTES(2);
+
+    unsigned char code = *fields++;
+    unsigned char sig_len = *fields++;
+
+    CHECK_BYTES(sig_len + 1);
+    switch (code) {
+    case 2: // INTERFACE
+      PARSE_STRING_FIELD(is_dbus_interface, "org.freedesktop.DBus");
+      break;
+    case 3: // MEMBER
+      PARSE_STRING_FIELD(is_hello, "Hello");
+      break;
+    case 5: // REPLY_SERIAL
+      PARSE_UINT32_FIELD(*serial);
+      break;
+    default:
+      SKIP_FIELD;
+      break;
+    }
+  }
+
+  return is_hello && is_dbus_interface;
+}
+
+static void handle_incoming(int fd) {
+  unsigned char inc[16];
+
+  bool handshaked = false;
+
+  while (read_exact(fd, inc, 16)) {
+    uint32_t body = *(uint32_t *)(inc + 4);
+    uint32_t serial = *(uint32_t *)(inc + 8);
+    uint32_t header = *(uint32_t *)(inc + 12);
+
+    printf("Message received: type=%u flags=%u version=%u\n", inc[1], inc[2],
+           inc[3]);
+    printf("  body.len=%u serial=%u header.len=%u\n", body, serial, header);
+
+    if (header > 0) {
+      unsigned char *hdr = malloc(header);
+      if (!hdr || !read_exact(fd, hdr, header)) {
         free(hdr);
         return;
       }
       printf("  header: ");
-      for (uint32_t i = 0; i < hd; i++) {
+      for (uint32_t i = 0; i < header; i++) {
         if (hdr[i] >= 32 && hdr[i] < 127)
           putchar(hdr[i]);
         else
           printf("<%02x>", hdr[i]);
       }
       putchar('\n');
+      if (is_hello(inc, hdr, header, &serial)) {
+        printf("haii :3\n");
+        haiii(fd, serial);
+        handshaked = true;
+      }
       free(hdr);
+
+      // skip body in case we alr handled the handshake thingy
+      if (handshaked) {
+        if (body > 0) {
+          unsigned char *data = malloc(body);
+          if (data) {
+            read_exact(fd, data, body);
+            free(data);
+          }
+        }
+        continue;
+      }
     }
 
     if (body > 0) {
       unsigned char *data = malloc(body);
-      if (!body || !read_exact(fd, data, body)) {
+      if (!data || !read_exact(fd, data, body)) {
         free(data);
         return;
       }
@@ -210,11 +384,6 @@ static void handle_messages(int fd) {
       putchar('\n');
       free(data);
     }
-
-    if (header[1] == 1) {
-      printf("haii :3\n");
-      haiii(fd, serial);
-    }
   }
 }
 
@@ -223,7 +392,7 @@ static void *handle_client(void *arg) {
   free(arg);
 
   handle_sasl(client);
-  handle_messages(client);
+  handle_incoming(client);
 
   close(client);
   return nullptr;
@@ -267,8 +436,8 @@ int main(void) {
       continue;
     }
 
-    pthread_t th;
-    pthread_create(&th, nullptr, handle_client, client);
-    pthread_detach(th);
+    pthread_t thread;
+    pthread_create(&thread, nullptr, handle_client, client);
+    pthread_detach(thread);
   }
 }
